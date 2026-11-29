@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -249,17 +249,67 @@ class StandingProvider(SignalProvider):
     _BREACH = {"amber", "red"}
     #: A row the board could not compute. Degraded, never green.
     _NO_DATA = {"no-data", "no_data"}
+    #: The fallback freshness window, used only where the publisher has not said
+    #: when a row lapses. Since uvularia#115 each row carries `valid_until`, the
+    #: publisher's own lapse instant (cut short at the next UTC midnight when the
+    #: row would change then); that is read first. This is the ceiling it falls
+    #: back from: uvularia's `FRESH_HOURS` in `core/evaluate.py`, which its schema
+    #: README asks consumers that cannot import the module to carry for rows that
+    #: predate `valid_until`. It is also applied as an upper bound when both are
+    #: present, so a publisher bug cannot stretch a row past a day.
+    FRESH_FOR = timedelta(hours=24)
 
     def __init__(
         self,
         location: str,
         *,
         obligations: Mapping[str, Sequence[str]] | Sequence[dict] | None = None,
+        clock: Callable[[], datetime] | None = None,
         timeout: float = 5.0,
     ) -> None:
         self.location = location
         self.timeout = timeout
+        # Injectable so a test can fix "now"; called per fetch so a long-lived
+        # process notices a row going stale as wall-clock advances.
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._subjects, self._titles = _index_obligations(obligations)
+
+    def _label(self, oid: str) -> str:
+        """`Title [id]`, else `subject/subject [id]`, else the bare id."""
+        name = self._titles.get(oid) or "/".join(self._subjects.get(oid, ()))
+        return f"{name} [{oid}]" if name else oid
+
+    def _stale_because(self, row: dict, now: datetime) -> str | None:
+        """Why `row` can no longer be shown as current, or None if it can.
+
+        A row is true only as of `evaluated_at`. It lapses at the earlier of the
+        publisher's `valid_until` and `FRESH_FOR` after `evaluated_at`. A
+        timestamp that cannot be parsed, or one from the future, cannot be shown
+        to be fresh, so it is stale too. A row with neither field comes from a
+        vault whose core predates them (uvularia schema README, "Compatibility
+        between releases") and is judged on its state alone, as before.
+        """
+        raw_eval, raw_until = row.get("evaluated_at"), row.get("valid_until")
+        if raw_eval is None and raw_until is None:
+            return None
+        lapses: list[datetime] = []
+        if raw_eval is not None:
+            evaluated = _parse_dt(str(raw_eval))
+            if evaluated is None:
+                return f"evaluated_at {raw_eval!r} unreadable"
+            if evaluated > now:
+                return f"evaluated_at {raw_eval} in the future"
+            lapses.append(evaluated + self.FRESH_FOR)
+        if raw_until is not None:
+            until = _parse_dt(str(raw_until))
+            if until is None:
+                return f"valid_until {raw_until!r} unreadable (evaluated_at {raw_eval})"
+            lapses.append(until)
+        lapse = min(lapses)
+        if now > lapse:
+            since = f"not re-checked since {raw_eval}" if raw_eval is not None else "no evaluated_at"
+            return f"{since}, current only until {lapse.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+        return None
 
     def fetch(self) -> tuple[tuple[Incident, ...], str | None]:
         try:
@@ -269,11 +319,26 @@ class StandingProvider(SignalProvider):
         if not isinstance(rows, list):
             return (), f"{self.name}: standing file is not a list of rows"
 
+        now = self._clock()
         incidents: list[Incident] = []
         unknowns: list[str] = []
+        stale: list[str] = []
         for row in rows:
             oid = str(row.get("id", "?"))
             state = str(row.get("state", "")).strip().lower()
+            lapse = self._stale_because(row, now)
+            if lapse is not None:
+                # A stale row is unknown, exactly like no-data (ADR-0006
+                # decision 3 and its 2026-11-29 amendment): it lands in
+                # `degraded`, which reaches every answer and clears
+                # `is_trustworthy`. It is named by title or subject because the
+                # model has no id-to-subject map and must be able to tell
+                # whether the question touches it.
+                stale.append(f"{lapse} for {self._label(oid)}")
+                if state not in self._BREACH:
+                    continue  # a stale green (or stale anything) is not compliance
+                # A stale amber/red keeps its incident below: time passing only
+                # makes a breach worse, so the gate must not weaken with age.
             if state == "green":
                 continue
             if state in self._BREACH:
@@ -295,7 +360,12 @@ class StandingProvider(SignalProvider):
             label = oid if state in self._NO_DATA or not state else f"{oid} (state {state!r})"
             unknowns.append(label)
 
-        degraded = f"{self.name}: no data for {', '.join(unknowns)}" if unknowns else None
+        problems = []
+        if unknowns:
+            problems.append(f"no data for {', '.join(unknowns)}")
+        if stale:
+            problems.extend(stale)
+        degraded = f"{self.name}: {'; '.join(problems)}" if problems else None
         return tuple(incidents), degraded
 
 

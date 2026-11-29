@@ -1,6 +1,6 @@
 # ADR-0006: A corpus can be a published bundle, and compliance is a signal
 
-**Status:** accepted · **Date:** 2026-10-03
+**Status:** accepted · **Date:** 2026-10-03 (amended 2026-11-29; see *Amendment 2026-11-29*)
 
 ## Context
 
@@ -92,3 +92,54 @@ crude-but-auditable rule the incident gate already uses. A feed that grows
 - The providers are wired by the runtime that hosts the engine (uvularia's Ask
   function), not by the Slack or CLI frontend, which stay pointed at the
   estate's own corpus and manual overrides.
+
+## Amendment 2026-11-29: a standing row is current only until it lapses
+
+**Who decided.** This is a feature decision taken by the Director session for
+the operator, under the operator's delegation for the 2026-11-29 issue sweep
+(issue #32, PR #36). It is recorded here so the operator can find it and
+overrule it; overruling it means superseding this amendment, not editing it.
+
+**Context.** Since lentago/uvularia#115 each standing row carries
+`evaluated_at`, the instant it was judged at, and `valid_until`, the instant
+after which the publisher says it must not be shown as current (the next UTC
+midnight when the row would change then, otherwise 24 hours after
+`evaluated_at`). A row is true only as of `evaluated_at`: if the vault's
+scheduled re-evaluation stops, a green goes on reading green after the board
+itself has stopped vouching for it. Decision 3 did not cover that case.
+
+**Decision.** `StandingProvider` treats a row as **stale** when the earlier of
+its `valid_until` and 24 hours after its `evaluated_at` has passed, when its
+`evaluated_at` is in the future, or when either timestamp cannot be parsed. The
+24 hours is a fallback, not a second source of truth: it is uvularia's
+`FRESH_HOURS`, held once in `StandingProvider.FRESH_FOR`, and applies as a
+ceiling when `valid_until` is absent or later. A row with neither field comes
+from a vault whose core predates them and is judged on its state alone, as
+uvularia's "Compatibility between releases" rule requires.
+
+A stale row is unknown, and is handled exactly as decision 3 handles `no-data`:
+it is reported in `degraded_signals`, never treated as satisfied. The degraded
+text names the obligation by title (or subjects) with its id beside it and says
+when it was last evaluated, so the model can tell whether a question touches
+it. A stale `amber` or `red` keeps its incident as well, because time passing
+only makes a breach worse; decision 2's gate does not weaken with age.
+
+**What the engine can and cannot enforce.** A degradation is a string with no
+subjects, so the engine cannot tell in code which question a stale row touches.
+The conservative choice follows from that: like `no-data`, a stale row clears
+`Answer.is_trustworthy` on *every* answer while it is stale, and every frontend
+must surface the caveat (invariant 3). The answer kind is not changed for a
+stale green; no-data does not change it either, and inventing a new kind would
+touch every frontend (ADR-0003). Narrowing the caveat to the questions a stale
+row touches would need structured, subject-bearing unknowns in the signal
+contract, and is left for a later decision.
+
+**Consequences.**
+
+- A stopped re-evaluation schedule makes the Ask box say "could not confirm"
+  within a day at most, and sooner when the publisher cut the row short.
+- While any row is stale, every answer carries the caveat, including answers
+  about unrelated topics. That is noisier than a per-question rule and is the
+  accepted price of not guessing.
+- A publisher whose clock runs ahead of the consumer's has each freshly
+  evaluated row reported as unknown for the width of that skew.

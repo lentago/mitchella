@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -249,16 +249,24 @@ class StandingProvider(SignalProvider):
     _BREACH = {"amber", "red"}
     #: A row the board could not compute. Degraded, never green.
     _NO_DATA = {"no-data", "no_data"}
+    #: How long a row's `evaluated_at` stays vouched for. Matches `FRESH_HOURS`
+    #: in uvularia's `core/evaluate.py`, so the Ask box and the boards agree on
+    #: when a row stops being current.
+    FRESH_FOR = timedelta(hours=24)
 
     def __init__(
         self,
         location: str,
         *,
         obligations: Mapping[str, Sequence[str]] | Sequence[dict] | None = None,
+        clock: Callable[[], datetime] | None = None,
         timeout: float = 5.0,
     ) -> None:
         self.location = location
         self.timeout = timeout
+        # Injectable so a test can fix "now"; called per fetch so a long-lived
+        # process notices a row going stale as wall-clock advances.
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._subjects, self._titles = _index_obligations(obligations)
 
     def fetch(self) -> tuple[tuple[Incident, ...], str | None]:
@@ -269,11 +277,27 @@ class StandingProvider(SignalProvider):
         if not isinstance(rows, list):
             return (), f"{self.name}: standing file is not a list of rows"
 
+        now = self._clock()
         incidents: list[Incident] = []
         unknowns: list[str] = []
+        # evaluated_at (as published) -> ids not re-checked since then.
+        stale: dict[str, list[str]] = {}
         for row in rows:
             oid = str(row.get("id", "?"))
             state = str(row.get("state", "")).strip().lower()
+            # A row is true only as of `evaluated_at`. Past the freshness
+            # window the board no longer vouches for it, so it is reported as
+            # degraded whatever its colour. A row with no `evaluated_at` comes
+            # from a vault that predates the field and is judged on its state
+            # alone, as before.
+            evaluated = row.get("evaluated_at")
+            if evaluated is not None:
+                when = _parse_dt(str(evaluated))
+                # An unparseable timestamp cannot be shown to be fresh.
+                if when is None or now - when > self.FRESH_FOR:
+                    stale.setdefault(str(evaluated), []).append(oid)
+                    if state == "green":
+                        continue  # a stale green is not compliance
             if state == "green":
                 continue
             if state in self._BREACH:
@@ -295,7 +319,14 @@ class StandingProvider(SignalProvider):
             label = oid if state in self._NO_DATA or not state else f"{oid} (state {state!r})"
             unknowns.append(label)
 
-        degraded = f"{self.name}: no data for {', '.join(unknowns)}" if unknowns else None
+        # A stale amber/red keeps its incident above: time passing only makes a
+        # breach worse, so the degradation is reported alongside it, not instead.
+        problems = []
+        if unknowns:
+            problems.append(f"no data for {', '.join(unknowns)}")
+        for evaluated, ids in stale.items():
+            problems.append(f"not re-checked since {evaluated} for {', '.join(ids)}")
+        degraded = f"{self.name}: {'; '.join(problems)}" if problems else None
         return tuple(incidents), degraded
 
 

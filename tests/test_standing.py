@@ -7,6 +7,7 @@ silent green. The committed fixture is the real demo standing file.
 """
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -103,6 +104,79 @@ def test_an_unreachable_standing_file_degrades(tmp_path):
     incidents, degraded = StandingProvider(str(tmp_path / "absent.json")).fetch()
     assert incidents == ()
     assert degraded
+
+
+# -- a row is true only as of evaluated_at --------------------------------
+
+NOW = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+
+def _evaluated(age: timedelta) -> str:
+    return (NOW - age).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fetch(tmp_path, row):
+    loc = _standing(tmp_path, [row])
+    provider = StandingProvider(loc, obligations={"ob-a": ["filing"]}, clock=lambda: NOW)
+    return provider.fetch()
+
+
+def test_a_fresh_green_row_is_healthy(tmp_path):
+    row = _row(id="ob-a", evaluated_at=_evaluated(timedelta(hours=1)))
+    assert _fetch(tmp_path, row) == ((), None)
+
+
+def test_a_row_just_under_the_threshold_is_still_fresh(tmp_path):
+    row = _row(id="ob-a", evaluated_at=_evaluated(timedelta(hours=24) - timedelta(seconds=1)))
+    assert _fetch(tmp_path, row) == ((), None)
+
+
+def test_a_row_exactly_at_the_threshold_is_still_fresh(tmp_path):
+    row = _row(id="ob-a", evaluated_at=_evaluated(timedelta(hours=24)))
+    assert _fetch(tmp_path, row) == ((), None)
+
+
+def test_a_row_just_over_the_threshold_is_degraded(tmp_path):
+    stamp = _evaluated(timedelta(hours=24, seconds=1))
+    incidents, degraded = _fetch(tmp_path, _row(id="ob-a", evaluated_at=stamp))
+    assert incidents == ()
+    assert degraded == f"uvularia-standing: not re-checked since {stamp} for ob-a"
+
+
+def test_a_stale_green_is_degraded_not_satisfied(tmp_path):
+    stamp = _evaluated(timedelta(days=3))
+    incidents, degraded = _fetch(tmp_path, _row(id="ob-a", state="green", evaluated_at=stamp))
+    assert incidents == ()  # not an incident: nothing is known to be wrong
+    assert degraded and "ob-a" in degraded and stamp in degraded
+
+
+@pytest.mark.parametrize("state", ["amber", "red"])
+def test_a_stale_breach_keeps_its_incident_and_is_also_degraded(tmp_path, state):
+    stamp = _evaluated(timedelta(days=3))
+    incidents, degraded = _fetch(tmp_path, _row(id="ob-a", state=state, evaluated_at=stamp))
+    assert [(i.status, i.subjects) for i in incidents] == [(state, ("filing",))]
+    assert degraded and "not re-checked" in degraded and "ob-a" in degraded
+
+
+def test_an_unparseable_evaluated_at_is_degraded_not_green(tmp_path):
+    incidents, degraded = _fetch(tmp_path, _row(id="ob-a", evaluated_at="yesterday-ish"))
+    assert incidents == ()
+    assert degraded and "ob-a" in degraded
+
+
+def test_a_row_without_evaluated_at_is_judged_on_its_state_alone(tmp_path):
+    """A vault whose core predates the field: handled as before."""
+    assert _fetch(tmp_path, _row(id="ob-a")) == ((), None)
+
+
+def test_stale_and_no_data_rows_are_both_reported(tmp_path):
+    stamp = _evaluated(timedelta(days=2))
+    loc = _standing(tmp_path, [
+        _row(id="ob-a", evaluated_at=stamp),
+        _row(id="ob-b", state="no-data"),
+    ])
+    _, degraded = StandingProvider(loc, clock=lambda: NOW).fetch()
+    assert "no data for ob-b" in degraded and "not re-checked" in degraded
 
 
 # -- subject sourcing -----------------------------------------------------

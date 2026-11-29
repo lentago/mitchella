@@ -13,7 +13,7 @@ issues hold the detail.
 Working: the engine, the corpus loader with two document shapes, the signal
 plane with honest degradation, the incident gate, the turn log, the demand loop,
 a CLI, a Slack frontend, and, via uvularia's Ask function, a website widget.
-90 tests, all against a fake client.
+95 tests, all against a fake client.
 
 Not working, or not proven:
 
